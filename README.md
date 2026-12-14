@@ -37,7 +37,7 @@ python scripts/build.py
 python scripts/install.py
 ```
 
-安装脚本会把 exe 复制到 `%LOCALAPPDATA%\Programs\HotCorners\`，创建开始菜单快捷方式 `触发角 Hot Corners`、控制面板卸载项和开机自启（均为当前用户，无需管理员权限）。卸载运行安装目录下的 `卸载.bat`，或 `python scripts/install.py --uninstall`。
+安装脚本会把 exe 复制到 `%LOCALAPPDATA%\Programs\HotCorners\`，创建开始菜单快捷方式 `触发角 Hot Corners`、控制面板卸载项和开机自启（均为当前用户）。**exe 自带 `requireAdministrator` manifest**：登录自启时会弹一次 UAC 确认，确认后程序以 HIGH 完整性运行，Win+Tab 才能作用于同样以管理员运行的前台窗口。以管理员身份运行安装脚本可在当前会话直接启动 HIGH 实例、不弹 UAC。卸载运行安装目录下的 `卸载.bat`，或 `python scripts/install.py --uninstall`。
 
 ### 方式 C：源码运行
 
@@ -92,6 +92,8 @@ python src\hot_corners.py --stop  # 停止
 ## 常见问题
 
 **只能触发一次，之后就没反应了？** v1.1.3 已修复。真因是 **Win+Tab 是开关**：第 1 次打开任务视图、第 2 次又把它关掉，所以反复甩角看起来像"闪一下就没了"。现在动作是幂等的——任务视图已打开时不会再发按键，反复触发会让它保持打开（按 Esc 关闭）。此前 v1.1.2 还修过两个状态机问题：运行时校准会挪走命中区、重新武装要求 70px 过大。日志新增 `动作结果: 任务视图已打开/未打开`，可直接区分"没检测到"和"动作没生效"。
+
+**只有某个程序在前台时不触发（例如 WorkBuddy）？** 这是 Windows 的 **UIPI**：若该程序以管理员（HIGH 完整性）运行，而触发角程序是 MEDIUM 完整性，`SendInput` 注入的 Win+Tab 会被系统丢弃（`SendInput` 仍返回成功）。日志里会有 `动作结果: 任务视图切换中 | 自身=MEDIUM, 前台=HIGH(admin) | UIPI: ...`。解决：v1.2.0 起 exe 自带 `requireAdministrator` manifest，登录自启时确认一次 UAC 即可；也可托盘「以管理员重启」。托盘「关于」与启动日志都会显示当前完整性级别。
 
 **系统缩放 / 浏览器放大后右上角不触发？** 显示缩放变化会让「屏幕尺寸」与「鼠标坐标」落到不同的坐标空间。v1.1.1 起程序声明 `PerMonitorV2` DPI 感知、统一使用物理坐标，并在分辨率/缩放变化时立即刷新边界并重置触发状态。`触发 ... | dpi=... | 前台=...` 一行可用于判断是检测问题还是动作问题；若日志出现 `边缘不可达提示`，说明鼠标停在角落带但够不到命中区（仅诊断，不改变行为）。
 

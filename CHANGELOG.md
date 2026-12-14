@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.2.0] - 2026-12-14
+
+### Fixed
+- **"Works in every app except WorkBuddy": UIPI.** Measured integrity levels: WorkBuddy `HIGH(admin)` (RID 12288), HotCorners.exe `MEDIUM` (8192), Chrome / Settings / explorer `MEDIUM`. Windows UIPI silently drops `SendInput` events from a MEDIUM process when the foreground window belongs to a HIGH-integrity process — `SendInput` still returns 4, so no error was logged. This is why only the admin-level app failed, and why earlier diagnostics (launched from WorkBuddy's own admin terminal, thus HIGH) always succeeded.
+  - `scripts/build.py` builds with `--uac-admin`, embedding a `requireAdministrator` manifest. Logon autostart therefore prompts once for UAC and then runs HIGH; running `scripts/install.py` from an admin shell launches a HIGH instance immediately with no prompt. (A Scheduled Task with `/RL HIGHEST` was tried first but `schtasks.exe` is blocked by this machine's program blacklist.)
+  - Tray gains **「以管理员重启（修复高权限窗口）」** (`ShellExecuteW` with `runas`) for one-click elevation when running MEDIUM (e.g. source mode).
+  - Startup log, tray "About" and the `动作结果` line now report integrity levels, and append an explicit `UIPI: ...` hint when the foreground is higher integrity than the app.
+  - `autostart_enabled()` / `set_autostart()` unchanged (HKCU Run); uninstall unchanged.
+
+### Added
+- `integrity_rid()` / `integrity_label()` / `foreground_pid()` diagnostics using `OpenProcessToken` + `GetTokenInformation(TokenIntegrityLevel)`.
+
 ## [1.1.3] - 2026-12-14
 
 ### Fixed

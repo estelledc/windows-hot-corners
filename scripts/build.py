@@ -24,6 +24,7 @@ def main():
     cmd = [
         sys.executable, "-m", "PyInstaller",
         "--noconfirm", "--clean", "--onefile", "--windowed",
+        "--uac-admin",  # 需要 HIGH 完整性，否则 UIPI 会丢弃对管理员窗口的按键注入
         "--icon=" + ICON,
         "--version-file=" + VER,
         "--name=HotCorners",

@@ -21,7 +21,7 @@ kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 
 APP_NAME = "触发角 Hot Corners"
-APP_VERSION = "1.1.3"
+APP_VERSION = "1.2.0"
 IS_FROZEN = getattr(sys, "frozen", False)
 
 APP_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "HotCorners")
@@ -143,6 +143,7 @@ ID_AUTOSTART = 4
 ID_LOG = 5
 ID_EXIT = 6
 ID_ABOUT = 7
+ID_ELEVATE = 8
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "HotCorners"
@@ -263,6 +264,20 @@ shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICOND
 shell32.Shell_NotifyIconW.restype = wintypes.BOOL
 shell32.ExtractIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT]
 shell32.ExtractIconW.restype = ctypes.c_void_p
+shell32.ShellExecuteW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                  wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_int]
+shell32.ShellExecuteW.restype = wintypes.HINSTANCE
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                      ctypes.POINTER(wintypes.HANDLE)]
+advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                         wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+advapi32.GetSidSubAuthorityCount.argtypes = [ctypes.c_void_p]
+advapi32.GetSidSubAuthorityCount.restype = ctypes.POINTER(ctypes.c_ubyte)
+advapi32.GetSidSubAuthority.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+advapi32.GetSidSubAuthority.restype = ctypes.POINTER(wintypes.DWORD)
 kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
 kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
@@ -329,6 +344,44 @@ def foreground_info():
         return "%s [%s] pid=%s" % (title.value or "?", cls.value or "?", pid.value)
     except Exception:
         return "?"
+
+
+INTEGRITY_LABELS = {0: "?", 4096: "LOW", 8192: "MEDIUM", 8448: "MEDIUM+",
+                    12288: "HIGH(admin)", 16384: "SYSTEM"}
+RID_HIGH = 12288
+
+
+def integrity_label(rid):
+    return INTEGRITY_LABELS.get(rid, hex(rid))
+
+
+def integrity_rid(pid):
+    """进程完整性 RID。UIPI 禁止低完整性进程向高完整性前台窗口注入输入。"""
+    try:
+        ph = kernel32.OpenProcess(0x1000, False, pid)
+        if not ph:
+            return 0
+        tok = wintypes.HANDLE()
+        if not advapi32.OpenProcessToken(ph, 0x0008, ctypes.byref(tok)):
+            return 0
+        buf = ctypes.create_string_buffer(128)
+        ln = wintypes.DWORD()
+        if not advapi32.GetTokenInformation(tok, 25, buf, 128, ctypes.byref(ln)):
+            return 0
+        sid = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]
+        n = advapi32.GetSidSubAuthorityCount(ctypes.c_void_p(sid))[0]
+        return advapi32.GetSidSubAuthority(ctypes.c_void_p(sid), n - 1)[0]
+    except Exception:
+        return 0
+
+
+def foreground_pid():
+    try:
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), ctypes.byref(pid))
+        return pid.value
+    except Exception:
+        return 0
 
 
 def send_win_key(vk):
@@ -454,6 +507,7 @@ class HotCorners:
         # 只记录"鼠标够不到命中区"的诊断信息，绝不改写屏幕边界
         self.edge_hint_at = 0.0
         self.taskview_requested_at = 0.0
+        self.il = integrity_rid(os.getpid())
         self.interval = 0
         self.stats = {"ticks": 0, "fast": 0, "triggers": 0, "switches": 0, "skips": 0}
         self.wndproc = WNDPROC(self._wndproc)  # 保持引用，防止被 GC
@@ -594,7 +648,13 @@ class HotCorners:
                 self.taskview_requested_at = now
                 send_win_key(VK_TAB)
                 time.sleep(0.25)
-                log("动作结果: 任务视图%s" % ("已打开" if taskview_visible() else "切换中"))
+                opened = taskview_visible()
+                fg_il = integrity_rid(foreground_pid())
+                log("动作结果: 任务视图%s | 自身=%s, 前台=%s%s"
+                    % ("已打开" if opened else "切换中", integrity_label(self.il),
+                       integrity_label(fg_il),
+                       " | UIPI: 前台权限更高，注入按键被系统丢弃，需以管理员运行"
+                       if (not opened and fg_il > self.il) else ""))
             elif action == "showdesktop":
                 send_win_key(VK_D)
             elif action == "blackscreen":
@@ -616,6 +676,8 @@ class HotCorners:
                            ID_AUTOSTART, "开机自动启动")
         user32.AppendMenuW(menu, MF_STRING, ID_LOG, "查看日志")
         user32.AppendMenuW(menu, MF_STRING, ID_ABOUT, "关于")
+        if self.il < RID_HIGH:
+            user32.AppendMenuW(menu, MF_STRING, ID_ELEVATE, "以管理员重启（修复高权限窗口）")
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, "")
         user32.AppendMenuW(menu, MF_STRING, ID_EXIT, "退出")
 
@@ -644,14 +706,21 @@ class HotCorners:
                 os.startfile(LOG_PATH)
             except Exception:
                 pass
+        elif cmd == ID_ELEVATE:
+            exe = sys.executable if IS_FROZEN else os.path.abspath(__file__)
+            r = shell32.ShellExecuteW(None, "runas", exe, None, None, 1)
+            log("以管理员重启: ShellExecuteW=%s" % r)
+            user32.DestroyWindow(self.hwnd)
+            return
         elif cmd == ID_ABOUT:
             user32.MessageBoxW(
                 self.hwnd,
-                "%s  v%s\n\n右上角：%s\n右下角：%s\n\n轮询：%d/%dms（空闲/接近边缘）\n重新武装：命中区外扩 %dpx\nDPI：%s（%s 坐标）\n运行：唤醒 %d 次，高频 %d 次，触发 %d 次，幂等跳过 %d 次，调速 %d 次\n进程 CPU：%.2fs\n\n配置文件：%s"
+                "%s  v%s\n\n右上角：%s\n右下角：%s\n\n轮询：%d/%dms（空闲/接近边缘）\n重新武装：命中区外扩 %dpx\nDPI：%s（%s 坐标）\n完整性：%s\n运行：唤醒 %d 次，高频 %d 次，触发 %d 次，幂等跳过 %d 次，调速 %d 次\n进程 CPU：%.2fs\n\n配置文件：%s"
                 % (APP_NAME, APP_VERSION, TOP_LABELS.get(cfg["top_right"], "?"),
                    BOTTOM_LABELS.get(cfg["bottom_right"], "?"), IDLE_MS, ACTIVE_MS,
                    min(int(cfg["release_px"]), int(cfg["hit_px"]) + RELEASE_CAP_PX),
                    DPI_MODE, "physical" if self.use_physical else "logical",
+                   integrity_label(self.il),
                    self.stats["ticks"], self.stats["fast"], self.stats["triggers"],
                    self.stats["skips"], self.stats["switches"], time.process_time(), CONFIG_PATH),
                 "关于 " + APP_NAME, 0x40)
@@ -722,9 +791,10 @@ class HotCorners:
             log("Shell_NotifyIconW(NIM_ADD) 失败: %s" % ctypes.get_last_error())
 
         self._set_interval(IDLE_MS)
-        log("启动 v%s (pid=%s, frozen=%s, poll=%d/%dms, dpi=%s, coords=%s, screen=%s)"
+        log("启动 v%s (pid=%s, frozen=%s, poll=%d/%dms, dpi=%s, coords=%s, il=%s, screen=%s)"
             % (APP_VERSION, os.getpid(), IS_FROZEN, IDLE_MS, ACTIVE_MS, DPI_MODE,
-               "physical" if self.use_physical else "logical", self.bounds))
+               "physical" if self.use_physical else "logical",
+               integrity_label(self.il), self.bounds))
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             user32.TranslateMessage(ctypes.byref(msg))

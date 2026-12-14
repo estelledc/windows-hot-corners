@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""把 HotCorners.exe 安装成一个正常的 Windows 桌面程序（无需管理员权限）。
+"""把 HotCorners.exe 安装成一个正常的 Windows 桌面程序。
+
+建议以管理员身份运行：这样安装后启动的实例即为 HIGH 完整性。
+exe 自带 requireAdministrator manifest，因此登录自启会弹一次 UAC 确认，
+确认后为 HIGH 完整性，SendInput 才能作用于以管理员运行的前台窗口（否则被 UIPI 拦截）。
 
 用法:  python install.py           安装
        python install.py --uninstall  卸载注册表项/快捷方式/自启并停止进程
@@ -95,6 +99,13 @@ def create_start_menu_entry():
 
 
 # ------------------------------------------------------- 注册表
+def is_admin():
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
 def set_run(value):
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
         if value is None:
@@ -110,7 +121,7 @@ def set_uninstall_entry(on):
     if on:
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, UNINST_KEY, 0, winreg.KEY_SET_VALUE) as k:
             winreg.SetValueEx(k, "DisplayName", 0, winreg.REG_SZ, "触发角 Hot Corners")
-            winreg.SetValueEx(k, "DisplayVersion", 0, winreg.REG_SZ, "1.1.3")
+            winreg.SetValueEx(k, "DisplayVersion", 0, winreg.REG_SZ, "1.2.0")
             winreg.SetValueEx(k, "Publisher", 0, winreg.REG_SZ, "WorkBuddy")
             winreg.SetValueEx(k, "DisplayIcon", 0, winreg.REG_SZ, EXE + ",0")
             winreg.SetValueEx(k, "InstallLocation", 0, winreg.REG_SZ, INSTALL_DIR)
@@ -171,10 +182,11 @@ def install():
     print(create_start_menu_entry())
     set_uninstall_entry(True)
     set_run('"%s"' % EXE)
-    # 独立进程启动（脱离安装脚本）
+    # 独立进程启动（脱离安装脚本）；安装脚本若为 admin，实例即为 HIGH
     subprocess.Popen([EXE], creationflags=0x00000008, close_fds=True)
     print("installed:", EXE)
     print("autostart:", '"%s"' % EXE)
+    print("instance integrity:", "HIGH(admin)" if is_admin() else "MEDIUM (UAC prompt on start)")
 
 
 def uninstall():
