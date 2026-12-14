@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.1.1] - 2026-12-14
+
+### Fixed
+- Hot corners could appear "dead" after display scaling / zoom changed: `GetSystemMetrics` and cursor coordinates may end up in different coordinate spaces, so the pointer never reaches the cached right edge.
+  - Process now opts into `PerMonitorV2` DPI awareness (with `PerMonitor` / `SystemAware` fallbacks) before creating any window.
+  - Uses `GetPhysicalCursorPos` together with physical screen metrics; falls back to a self-consistent logical-coordinate pair when DPI awareness is unavailable.
+  - Adaptive edge calibration: when the cursor repeatedly reaches the corner band but stops short of the cached right edge, the effective right edge is recalibrated (only within 200 px of the edge, so ordinary movement cannot cause false calibration); refreshed with the periodic bounds refresh.
+- Trigger log now records DPI mode, coordinate space and the foreground window (title / class / pid), making "detected but action had no visible effect" issues diagnosable.
+
+### Added
+- `scripts/test_logic.py`: cases for coordinate-space offset, edge calibration and false-calibration guard; output is ASCII-safe for Windows CI.
+
 ## [1.1.0] - 2026-12-14
 
 ### Changed

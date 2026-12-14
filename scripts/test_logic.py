@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""优化后 tick 逻辑的回归测试（不移动真实鼠标、不触发真实动作）"""
+"""Regression tests for the corner-detection state machine.
+
+No real mouse movement, no real actions, no real windows. Output is ASCII-safe
+so it also runs on GitHub Actions Windows runners (cp1252 console).
+"""
 import os
 import sys
 import time
@@ -24,7 +28,8 @@ def fake_key(vk):
 
 
 drag = [False]
-h.user32.GetCursorPos = fake_cursor
+h.log = lambda msg: None           # keep tests out of the real runtime log
+obj.get_cursor = fake_cursor          # physical or logical cursor API, per DPI mode
 h.user32.GetAsyncKeyState = fake_key
 obj._set_interval = lambda ms: intervals.append(ms)
 obj._fire = lambda a, z: fires.append((z, a))
@@ -42,36 +47,60 @@ def check(name, cond):
         raise SystemExit(1)
 
 
-# 1. 屏幕中间：低频、零触发
+# 1. Cursor in the middle: idle polling, no trigger
 ticks(6)
-check("中间位置使用低频轮询", intervals[-1] == h.IDLE_MS)
-check("中间位置无触发", fires == [])
+check("idle polling in middle", intervals[-1] == h.IDLE_MS)
+check("no trigger in middle", fires == [])
 
-# 2. 右上角停留 -> 恰好触发一次，且切到高频
+# 2. Top-right dwell -> exactly one trigger, high-frequency polling
 cur[:] = [2558, 1]
 ticks(12)
-check("接近右边缘切到高频", intervals[-1] == h.ACTIVE_MS)
-check("右上角触发一次 taskview", fires == [("top", "taskview")])
-check("边沿触发不重复", len(fires) == 1)
+check("active polling near edge", intervals[-1] == h.ACTIVE_MS)
+check("top-right triggers taskview", fires == [("top", "taskview")])
+check("edge-triggered, no repeat", len(fires) == 1)
 
-# 3. 回到中间重新武装，再到右下角 -> 触发黑屏
+# 3. Leave, re-arm, bottom-right -> blackscreen
 cur[:] = [1280, 720]
 ticks(6)
-check("离开后重新武装", obj.armed_top and obj.armed_bottom)
+check("re-armed after leaving", obj.armed_top and obj.armed_bottom)
 cur[:] = [2558, 1439]
 ticks(12)
-check("右下角触发 blackscreen", fires[-1] == ("bottom", "blackscreen"))
-check("累计仅两次触发", len(fires) == 2)
+check("bottom-right triggers blackscreen", fires[-1] == ("bottom", "blackscreen"))
+check("exactly two triggers so far", len(fires) == 2)
 
-# 4. 拖拽时不触发
+# 4. Dragging suppresses corners
 cur[:] = [1280, 720]
 ticks(6)
 cur[:] = [2558, 1]
 drag[0] = True
 ticks(12)
-check("拖拽不触发", len(fires) == 2)
+check("drag suppresses trigger", len(fires) == 2)
 drag[0] = False
 
-# 5. 快速路径的 API 调用量
-print("\n统计:", obj.stats)
-print("完成，逻辑回归通过")
+# 5. Coordinate-space offset: after a DPI/zoom change the cursor can only reach
+#    right-20 in the corner band. The detector must calibrate and still trigger.
+cur[:] = [1280, 720]
+ticks(6)
+obj.stats["ticks"] = 1            # avoid the 64-tick bounds refresh during the case
+obj.right_eff = None
+obj.edge_probe = 0
+cur[:] = [2540, 1]
+ticks(12)
+check("edge calibration applied", obj.right_eff == 2541)
+check("trigger after calibration", fires[-1] == ("top", "taskview"))
+check("exactly three triggers", len(fires) == 3)
+
+# 6. No false calibration for ordinary cursor movement near the top edge
+cur[:] = [1280, 720]
+ticks(6)
+obj.stats["ticks"] = 1
+obj.right_eff = None
+obj.edge_probe = 0
+n_before = len(fires)
+cur[:] = [1280, 1]
+ticks(8)
+check("no false calibration in middle", obj.right_eff is None)
+check("no false trigger near top middle", len(fires) == n_before)
+
+print("\nStats: %s" % obj.stats)
+print("All logic regression tests passed")

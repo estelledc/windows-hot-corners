@@ -21,7 +21,7 @@ kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 
 APP_NAME = "触发角 Hot Corners"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 IS_FROZEN = getattr(sys, "frozen", False)
 
 APP_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "HotCorners")
@@ -128,6 +128,8 @@ SM_CYVIRTUALSCREEN = 79
 IDLE_MS = 150
 ACTIVE_MS = 25
 NEAR_MIN_PX = 120
+EDGE_PROBE_Y = 40      # 角落 y 区域，用于探测"鼠标实际能到达的右边界"
+EDGE_PROBE_RANGE = 200 # 只在这个范围内做边界校准，避免误判普通操作
 
 ID_ENABLE = 1
 ID_TOP = 2
@@ -261,8 +263,69 @@ kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
 kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
 kernel32.CreateMutexW.restype = wintypes.HANDLE
 
+# DPI / 物理坐标：避免显示缩放后 GetSystemMetrics 与光标坐标处于不同坐标系
+try:
+    user32.GetPhysicalCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    user32.GetPhysicalCursorPos.restype = wintypes.BOOL
+    HAS_PHYSICAL_CURSOR = True
+except AttributeError:
+    HAS_PHYSICAL_CURSOR = False
+try:
+    user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+    user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+except AttributeError:
+    pass
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+DPI_MODE = "Unaware"
+
 
 # ---------------------------------------------------------------- 动作
+def enable_dpi_awareness():
+    """必须在创建任何窗口前调用：让屏幕尺寸与光标坐标统一到物理坐标系。
+
+    DPI-unaware 进程在缩放变化后，GetSystemMetrics 与 GetCursorPos 可能落在
+    不同的坐标空间，导致"鼠标到不了右上角"，这是热角类工具最常见失效原因。
+    """
+    global DPI_MODE
+    try:
+        if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):  # PER_MONITOR_AWARE_V2
+            DPI_MODE = "PerMonitorV2"
+            return DPI_MODE
+    except Exception:
+        pass
+    try:
+        shcore = ctypes.WinDLL("shcore", use_last_error=True)
+        if shcore.SetProcessDpiAwareness(2) == 0:  # PER_MONITOR_AWARE
+            DPI_MODE = "PerMonitor"
+            return DPI_MODE
+    except Exception:
+        pass
+    try:
+        if user32.SetProcessDPIAware():
+            DPI_MODE = "System"
+    except Exception:
+        pass
+    return DPI_MODE
+
+
+def foreground_info():
+    """触发时的现场信息，用于定位"动作没生效"类问题"""
+    try:
+        hwnd = user32.GetForegroundWindow()
+        title = ctypes.create_unicode_buffer(256)
+        cls = ctypes.create_unicode_buffer(128)
+        pid = wintypes.DWORD()
+        user32.GetWindowTextW(hwnd, title, 256)
+        user32.GetClassNameW(hwnd, cls, 128)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return "%s [%s] pid=%s" % (title.value or "?", cls.value or "?", pid.value)
+    except Exception:
+        return "?"
+
+
 def send_win_key(vk):
     """模拟 Win+<vk>，用于任务视图 / 显示桌面"""
     def ki(vk_, flags):
@@ -363,6 +426,12 @@ class HotCorners:
         self.point = wintypes.POINT()
         self.bounds = self._bounds()
         self.near_px = max(NEAR_MIN_PX, int(cfg["release_px"]) + 30)
+        # aware 进程用物理坐标（与 GetSystemMetrics 一致）；unaware 时退回逻辑坐标
+        self.use_physical = HAS_PHYSICAL_CURSOR and DPI_MODE != "Unaware"
+        self.get_cursor = user32.GetPhysicalCursorPos if self.use_physical else user32.GetCursorPos
+        # 边界自适应校准：兜底处理缩放/窗口边框导致"鼠标到不了右边缘"
+        self.right_eff = None
+        self.edge_probe = 0
         self.interval = 0
         self.stats = {"ticks": 0, "fast": 0, "triggers": 0, "switches": 0}
         self.wndproc = WNDPROC(self._wndproc)  # 保持引用，防止被 GC
@@ -390,13 +459,15 @@ class HotCorners:
     def tick(self):
         cfg = self.cfg
         p = self.point  # 复用结构体，避免每次唤醒分配
-        if not user32.GetCursorPos(ctypes.byref(p)):
+        if not self.get_cursor(ctypes.byref(p)):
             return
         ticks = self.stats["ticks"] + 1
         self.stats["ticks"] = ticks
         # 屏幕布局变化：低频惰性刷新（每 64 次唤醒一次，4 次 GetSystemMetrics）
         if ticks & 63 == 0:
             self.bounds = self._bounds()
+            self.right_eff = None
+            self.edge_probe = 0
 
         if not cfg["enabled"]:
             self._set_interval(IDLE_MS)
@@ -408,9 +479,23 @@ class HotCorners:
         release = int(cfg["release_px"])
         dwell = float(cfg["dwell_ms"])
 
+        # 边界自适应校准：鼠标已在角落 y 区域、也很靠右，却始终够不到缓存的
+        # 右边界（显示缩放变化后坐标空间不一致 / 窗口保留边框时会这样）。
+        # 只在距右边缘 EDGE_PROBE_RANGE 内校准，避免把普通操作误判成边缘。
+        if self.right_eff is None and right - EDGE_PROBE_RANGE < x < right - 5 \
+                and (y <= top + EDGE_PROBE_Y or y >= bottom - EDGE_PROBE_Y):
+            if x > self.edge_probe:
+                self.edge_probe = x
+                if right - self.edge_probe > hit + 5:
+                    self.right_eff = self.edge_probe + 1
+                    log("边界校准: 右边界 %s -> %s (dpi=%s, coords=%s)"
+                        % (right, self.right_eff, DPI_MODE,
+                           "physical" if self.use_physical else "logical"))
+        right = self.right_eff or right
+
         # 快速路径：远离右边缘 -> 降频、重新武装、立即返回
         # near_px > release_px，因此此时必然已离开释放半径，可安全重置状态
-        if x < right - self.near_px or x > right:
+        if x < right - self.near_px:
             self._set_interval(IDLE_MS)
             self.armed_top = True
             self.armed_bottom = True
@@ -469,8 +554,10 @@ class HotCorners:
             self.enter_bottom = 0.0
 
     def _fire(self, action, zone):
-        log("触发 %s -> %s" % (zone, action))
         self.stats["triggers"] += 1
+        log("触发 %s -> %s | dpi=%s | coords=%s | 前台=%s"
+            % (zone, action, DPI_MODE, "physical" if self.use_physical else "logical",
+               foreground_info()))
         try:
             if action == "taskview":
                 send_win_key(VK_TAB)
@@ -499,7 +586,7 @@ class HotCorners:
         user32.AppendMenuW(menu, MF_STRING, ID_EXIT, "退出")
 
         p = wintypes.POINT()
-        user32.GetCursorPos(ctypes.byref(p))
+        self.get_cursor(ctypes.byref(p))
         user32.SetForegroundWindow(self.hwnd)
         cmd = user32.TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                                     p.x, p.y, 0, self.hwnd, None)
@@ -526,9 +613,10 @@ class HotCorners:
         elif cmd == ID_ABOUT:
             user32.MessageBoxW(
                 self.hwnd,
-                "%s  v%s\n\n右上角：%s\n右下角：%s\n\n轮询：%d/%dms（空闲/接近边缘）\n运行：唤醒 %d 次，高频 %d 次，触发 %d 次，调速 %d 次\n进程 CPU：%.2fs\n\n配置文件：%s"
+                "%s  v%s\n\n右上角：%s\n右下角：%s\n\n轮询：%d/%dms（空闲/接近边缘）\nDPI：%s（%s 坐标）\n运行：唤醒 %d 次，高频 %d 次，触发 %d 次，调速 %d 次\n进程 CPU：%.2fs\n\n配置文件：%s"
                 % (APP_NAME, APP_VERSION, TOP_LABELS.get(cfg["top_right"], "?"),
                    BOTTOM_LABELS.get(cfg["bottom_right"], "?"), IDLE_MS, ACTIVE_MS,
+                   DPI_MODE, "physical" if self.use_physical else "logical",
                    self.stats["ticks"], self.stats["fast"], self.stats["triggers"],
                    self.stats["switches"], time.process_time(), CONFIG_PATH),
                 "关于 " + APP_NAME, 0x40)
@@ -593,8 +681,9 @@ class HotCorners:
             log("Shell_NotifyIconW(NIM_ADD) 失败: %s" % ctypes.get_last_error())
 
         self._set_interval(IDLE_MS)
-        log("启动 v%s (pid=%s, frozen=%s, poll=%d/%dms, screen=%s)"
-            % (APP_VERSION, os.getpid(), IS_FROZEN, IDLE_MS, ACTIVE_MS, self.bounds))
+        log("启动 v%s (pid=%s, frozen=%s, poll=%d/%dms, dpi=%s, coords=%s, screen=%s)"
+            % (APP_VERSION, os.getpid(), IS_FROZEN, IDLE_MS, ACTIVE_MS, DPI_MODE,
+               "physical" if self.use_physical else "logical", self.bounds))
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             user32.TranslateMessage(ctypes.byref(msg))
@@ -603,6 +692,7 @@ class HotCorners:
 
 
 def main():
+    enable_dpi_awareness()  # 必须早于任何窗口创建
     if "--stop" in sys.argv:
         stop_existing()
         return
