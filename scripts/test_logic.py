@@ -11,8 +11,11 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 import hot_corners as h
 
-cfg = h.load_config()
+cfg = dict(h.DEFAULTS)            # never depend on the machine's config.json
 obj = h.HotCorners(cfg)
+FIXED_BOUNDS = (0, 0, 2560, 1440)  # CI runners have a different screen size
+obj._bounds = lambda: FIXED_BOUNDS
+obj.bounds = FIXED_BOUNDS
 cur = [1280, 720]
 fires = []
 intervals = []
