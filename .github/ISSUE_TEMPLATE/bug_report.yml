@@ -1,0 +1,41 @@
+name: Bug 报告
+description: 反馈触发角不生效、误触发或崩溃
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么
+      description: 简述问题与期望行为
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      description: 1. 把鼠标移到… 2. … 
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / Windows 版本
+      placeholder: "v1.1.0 / Windows 11 24H2"
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: 日志
+      description: 粘贴 %APPDATA%\HotCorners\hotcorners.log 的相关片段
+      render: text
+  - type: textarea
+    id: config
+    attributes:
+      label: 配置
+      description: 如修改过 config.json，请贴出内容
+      render: json

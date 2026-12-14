@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 360" width="800" height="360" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">
+  <rect width="800" height="360" rx="16" fill="#f6f8fa"/>
+  <!-- screen -->
+  <rect x="70" y="46" width="660" height="248" rx="14" fill="#e4e9f0" stroke="#9aa8bd" stroke-width="3"/>
+  <rect x="90" y="66" width="620" height="208" rx="8" fill="#fbfcfe"/>
+  <!-- stand -->
+  <rect x="380" y="294" width="40" height="16" rx="4" fill="#9aa8bd"/>
+  <rect x="340" y="308" width="120" height="10" rx="5" fill="#9aa8bd"/>
+  <!-- top-right corner highlight -->
+  <rect x="690" y="46" width="40" height="40" rx="10" fill="#4cc2ff"/>
+  <path d="M698 56h10v8h-10z M712 56h10v8h-10z M698 68h10v8h-10z M712 68h10v8h-10z" fill="#16384f"/>
+  <!-- bottom-right corner highlight -->
+  <circle cx="710" cy="254" r="20" fill="#ffb054"/>
+  <circle cx="710" cy="254" r="11" fill="#fbfcfe"/>
+  <path d="M703 247l14 14" stroke="#ffb054" stroke-width="4" stroke-linecap="round"/>
+  <!-- labels -->
+  <text x="660" y="112" font-size="17" font-weight="600" fill="#1b6fa8" text-anchor="end">右上角 · 任务视图</text>
+  <path d="M664 96h20l-6-6m6 6l-6 6" stroke="#1b6fa8" stroke-width="2" fill="none"/>
+  <text x="660" y="222" font-size="17" font-weight="600" fill="#c2711a" text-anchor="end">右下角 · 关闭显示器</text>
+  <path d="M664 232h20l-6-6m6 6l-6 6" stroke="#c2711a" stroke-width="2" fill="none"/>
+  <!-- center title -->
+  <text x="400" y="158" font-size="30" font-weight="700" fill="#24292f" text-anchor="middle">Hot Corners for Windows</text>
+  <text x="400" y="194" font-size="16" fill="#57606a" text-anchor="middle">把鼠标甩到角落，停 0.2 秒即触发</text>
+  <text x="400" y="222" font-size="14" fill="#57606a" text-anchor="middle">托盘常驻 · 零运行时依赖 · 自适应轮询</text>
+</svg>

@@ -1,0 +1,4 @@
+# Only needed for building the standalone exe and the icon.
+# The resulting HotCorners.exe has no runtime dependencies.
+pyinstaller>=6.10
+pillow>=10
