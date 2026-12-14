@@ -110,7 +110,7 @@ def set_uninstall_entry(on):
     if on:
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, UNINST_KEY, 0, winreg.KEY_SET_VALUE) as k:
             winreg.SetValueEx(k, "DisplayName", 0, winreg.REG_SZ, "触发角 Hot Corners")
-            winreg.SetValueEx(k, "DisplayVersion", 0, winreg.REG_SZ, "1.1.2")
+            winreg.SetValueEx(k, "DisplayVersion", 0, winreg.REG_SZ, "1.1.3")
             winreg.SetValueEx(k, "Publisher", 0, winreg.REG_SZ, "WorkBuddy")
             winreg.SetValueEx(k, "DisplayIcon", 0, winreg.REG_SZ, EXE + ",0")
             winreg.SetValueEx(k, "InstallLocation", 0, winreg.REG_SZ, INSTALL_DIR)

@@ -113,5 +113,28 @@ move(1280, 1, 10)
 check("no false trigger near top middle", len(fires) == n)
 check("no calibration state at all", not hasattr(obj, "right_eff"))
 
+# 9. REGRESSION: Win+Tab is a toggle. Re-triggering while Task View is open
+#    must NOT send another Win+Tab (which would close it => "works only once").
+calls = []
+real_fire = type(obj)._fire
+h.taskview_visible = lambda: True
+h.send_win_key = lambda vk: calls.append(vk)
+real_fire(obj, "taskview", "top")
+check("no toggle when task view already open", calls == [])
+check("skip counter incremented", obj.stats["skips"] == 1)
+h.taskview_visible = lambda: False
+obj.taskview_requested_at = 0.0
+real_fire(obj, "taskview", "top")
+check("Win+Tab sent when task view closed", calls == [h.VK_TAB])
+real_fire(obj, "taskview", "top")
+check("grace window suppresses a second toggle", calls == [h.VK_TAB])
+check("skip counter after grace", obj.stats["skips"] == 2)
+
+# 10. x-direction slack: cursor a few px short of the cached edge still hits
+move(1280, 720, 6)
+n = len(fires)
+move(2538, 1)                 # right=2560, hit=10, slack=16 -> threshold 2534
+check("x slack covers near-edge cursor", len(fires) == n + 1)
+
 print("\nStats: %s" % obj.stats)
 print("All logic regression tests passed")

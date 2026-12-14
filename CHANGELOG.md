@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.1.3] - 2026-12-14
+
+### Fixed
+- **Actual root cause of "works once, then never again": `Win+Tab` is a toggle.** Measured on this machine: 1st `Win+Tab` opens Task View (`XamlExplorerHostIslandWindow`), 2nd closes it, 3rd opens it again. Logs showed 11 triggers in 16 s with the foreground always WorkBuddy — detection was fine and the key injection worked, but every repeated corner flick flipped Task View back off, so it looked like "nothing happens".
+  - `taskview_visible()` identifies Task View via the **foreground window class** `XamlExplorerHostIslandWindow`. Measured: `FindWindowW` returns a hidden cached XAML island and `EnumWindows` cannot see the live one at all, so both were wrong predicates and the first idempotency attempt did nothing. A short `TASKVIEW_OPEN_GRACE_S = 0.8` window also covers the race between sending `Win+Tab` and the UI actually switching.
+  - The action is now idempotent: if Task View is already open, no key is sent. Triggering the corner repeatedly now keeps it open instead of toggling it off.
+  - Tray "About" shows the idempotent-skip counter; the log records `动作结果: 任务视图已打开/未打开` after the action so "detected but no visible effect" is finally distinguishable (the previous `前台=` line was logged *before* the action).
+- Added `EDGE_SLACK_PX = 16` of x-direction tolerance to the hit zone (y stays strictly at the edge), covering cursors that stop a few pixels short of the cached right edge (`边缘不可达提示: x=2548, 命中区 x>=2550` in the wild). The re-arm hysteresis is still measured from the nominal corner, so the extra tolerance cannot push the re-arm zone away again.
+- Verified no cursor clipping and no coordinate-space mismatch: `GetClipCursor` = full `0,0,2560,1440`, and a relative mouse push reaches `(2559,0)` while Chrome is maximized.
+
+### Added
+- `scripts/test_logic.py`: 18 cases, including idempotent Task View action, skip counter and x-slack coverage.
+
 ## [1.1.2] - 2026-12-14
 
 ### Fixed

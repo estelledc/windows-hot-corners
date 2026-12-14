@@ -21,7 +21,7 @@ kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 
 APP_NAME = "触发角 Hot Corners"
-APP_VERSION = "1.1.2"
+APP_VERSION = "1.1.3"
 IS_FROZEN = getattr(sys, "frozen", False)
 
 APP_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "HotCorners")
@@ -131,7 +131,10 @@ NEAR_MIN_PX = 120
 RELEASE_CAP_PX = 8     # 重新武装滞回上限：相对命中区外扩，过大会导致"只触发一次"
 EDGE_HINT_PX = 64      # 仅用于诊断日志：鼠标停在角落带却够不到命中区时提示
 EDGE_OVER_PX = 2       # 允许坐标略微超出屏幕边界
-ACTION_COOLDOWN_S = 0.4  # 触发后最短间隔；armed 标志已负责防连发，这里只做双保险
+EDGE_SLACK_PX = 16     # x 方向额外余量：某些窗口/缩放下鼠标差几像素够不到右边缘
+ACTION_COOLDOWN_S = 0.4    # 触发后最短间隔；armed 标志已负责防连发，这里只做双保险
+TASKVIEW_CLASS = "XamlExplorerHostIslandWindow"
+TASKVIEW_OPEN_GRACE_S = 0.8  # Win+Tab 发出后 UI 切换有延迟，此窗口内不再重复发送
 
 ID_ENABLE = 1
 ID_TOP = 2
@@ -342,6 +345,23 @@ def send_win_key(vk):
         log("SendInput 只发送了 %s/4 个事件, err=%s" % (sent, ctypes.get_last_error()))
 
 
+def foreground_class():
+    """前台窗口类名。任务视图是 XAML island 窗口，FindWindowW/EnumWindows
+    都拿不到它（属于另一个输入桌面），只有前台窗口能可靠识别。"""
+    try:
+        hwnd = user32.GetForegroundWindow()
+        cls = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(hwnd, cls, 128)
+        return cls.value or ""
+    except Exception:
+        return ""
+
+
+def taskview_visible():
+    """Win+Tab 是 toggle：任务视图已打开时再发一次会把它关掉。"""
+    return foreground_class() == TASKVIEW_CLASS
+
+
 def app_icon():
     """打包成 exe 后使用程序自身图标，源码模式回退到系统默认图标"""
     if IS_FROZEN:
@@ -433,8 +453,9 @@ class HotCorners:
         self.get_cursor = user32.GetPhysicalCursorPos if self.use_physical else user32.GetCursorPos
         # 只记录"鼠标够不到命中区"的诊断信息，绝不改写屏幕边界
         self.edge_hint_at = 0.0
+        self.taskview_requested_at = 0.0
         self.interval = 0
-        self.stats = {"ticks": 0, "fast": 0, "triggers": 0, "switches": 0}
+        self.stats = {"ticks": 0, "fast": 0, "triggers": 0, "switches": 0, "skips": 0}
         self.wndproc = WNDPROC(self._wndproc)  # 保持引用，防止被 GC
 
     # ---- 角落检测
@@ -493,13 +514,16 @@ class HotCorners:
         self._set_interval(ACTIVE_MS)
         self.stats["fast"] += 1
 
-        # 命中区不设 x 上界：缩放下光标坐标可能略超缓存的屏幕边界
-        corner_x = x >= right - hit
+        # 命中区不设 x 上界：缩放下光标坐标可能略超缓存的屏幕边界；
+        # x 方向额外放 slack，覆盖"差几像素够不到右边缘"的情形（y 仍严格贴边）
+        corner_x = x >= right - hit - EDGE_SLACK_PX
         top_hit = corner_x and top - EDGE_OVER_PX <= y <= top + hit
         bottom_hit = corner_x and bottom - hit <= y <= bottom + EDGE_OVER_PX
         armed_top, armed_bottom = self.armed_top, self.armed_bottom
 
         # 离开命中区外沿 + 滞回半径即重新武装（边沿触发，防止抖动连发）
+        # 相对"名义角落"(right-hit)计算滞回，不受 x 容错余量影响，
+        # 否则容错余量会把滞回区推远，短距离拉回又无法重新武装
         rearm_x = x < right - hit - release
         if not armed_top and (rearm_x or y > top + hit + release):
             self.armed_top = armed_top = True
@@ -507,14 +531,14 @@ class HotCorners:
             self.armed_bottom = armed_bottom = True
 
         # 仅诊断、绝不改写边界：鼠标贴在角落带、很靠右却够不到命中区
-        if right - EDGE_HINT_PX <= x < right - hit and (
+        if right - EDGE_HINT_PX <= x < right - hit - EDGE_SLACK_PX and (
                 top - EDGE_OVER_PX <= y <= top + hit or
                 bottom - hit <= y <= bottom + EDGE_OVER_PX):
             now_hint = time.monotonic()
             if now_hint - self.edge_hint_at > 30.0:
                 self.edge_hint_at = now_hint
                 log("边缘不可达提示: x=%d, 命中区 x>=%d, right=%d (dpi=%s, coords=%s)"
-                    % (x, right - hit, right, DPI_MODE,
+                    % (x, right - hit - EDGE_SLACK_PX, right, DPI_MODE,
                        "physical" if self.use_physical else "logical"))
 
         top_action = cfg["top_right"]
@@ -560,7 +584,17 @@ class HotCorners:
                foreground_info()))
         try:
             if action == "taskview":
+                # Win+Tab 是 toggle：已打开时重复发送会关掉任务视图，
+                # 表现为"第一次有效、之后再甩角就没反应"。这里做幂等处理；
+                # 另加短宽限期覆盖按键发出后 UI 尚未切换的竞态。
+                now = time.monotonic()
+                if taskview_visible() or now - self.taskview_requested_at < TASKVIEW_OPEN_GRACE_S:
+                    self.stats["skips"] += 1
+                    return
+                self.taskview_requested_at = now
                 send_win_key(VK_TAB)
+                time.sleep(0.25)
+                log("动作结果: 任务视图%s" % ("已打开" if taskview_visible() else "切换中"))
             elif action == "showdesktop":
                 send_win_key(VK_D)
             elif action == "blackscreen":
@@ -613,13 +647,13 @@ class HotCorners:
         elif cmd == ID_ABOUT:
             user32.MessageBoxW(
                 self.hwnd,
-                "%s  v%s\n\n右上角：%s\n右下角：%s\n\n轮询：%d/%dms（空闲/接近边缘）\n重新武装：命中区外扩 %dpx\nDPI：%s（%s 坐标）\n运行：唤醒 %d 次，高频 %d 次，触发 %d 次，调速 %d 次\n进程 CPU：%.2fs\n\n配置文件：%s"
+                "%s  v%s\n\n右上角：%s\n右下角：%s\n\n轮询：%d/%dms（空闲/接近边缘）\n重新武装：命中区外扩 %dpx\nDPI：%s（%s 坐标）\n运行：唤醒 %d 次，高频 %d 次，触发 %d 次，幂等跳过 %d 次，调速 %d 次\n进程 CPU：%.2fs\n\n配置文件：%s"
                 % (APP_NAME, APP_VERSION, TOP_LABELS.get(cfg["top_right"], "?"),
                    BOTTOM_LABELS.get(cfg["bottom_right"], "?"), IDLE_MS, ACTIVE_MS,
                    min(int(cfg["release_px"]), int(cfg["hit_px"]) + RELEASE_CAP_PX),
                    DPI_MODE, "physical" if self.use_physical else "logical",
                    self.stats["ticks"], self.stats["fast"], self.stats["triggers"],
-                   self.stats["switches"], time.process_time(), CONFIG_PATH),
+                   self.stats["skips"], self.stats["switches"], time.process_time(), CONFIG_PATH),
                 "关于 " + APP_NAME, 0x40)
         elif cmd == ID_EXIT:
             user32.DestroyWindow(self.hwnd)
@@ -649,6 +683,7 @@ class HotCorners:
                 self.enter_top = self.enter_bottom = 0.0
                 self.cooldown_top = self.cooldown_bottom = 0.0
                 self.edge_hint_at = 0.0
+                self.taskview_requested_at = 0.0
                 return 0
             if msg == WM_DESTROY:
                 if self.nid:
