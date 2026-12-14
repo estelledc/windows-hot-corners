@@ -21,7 +21,7 @@ kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 
 APP_NAME = "触发角 Hot Corners"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.2"
 IS_FROZEN = getattr(sys, "frozen", False)
 
 APP_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "HotCorners")
@@ -128,8 +128,10 @@ SM_CYVIRTUALSCREEN = 79
 IDLE_MS = 150
 ACTIVE_MS = 25
 NEAR_MIN_PX = 120
-EDGE_PROBE_Y = 40      # 角落 y 区域，用于探测"鼠标实际能到达的右边界"
-EDGE_PROBE_RANGE = 200 # 只在这个范围内做边界校准，避免误判普通操作
+RELEASE_CAP_PX = 8     # 重新武装滞回上限：相对命中区外扩，过大会导致"只触发一次"
+EDGE_HINT_PX = 64      # 仅用于诊断日志：鼠标停在角落带却够不到命中区时提示
+EDGE_OVER_PX = 2       # 允许坐标略微超出屏幕边界
+ACTION_COOLDOWN_S = 0.4  # 触发后最短间隔；armed 标志已负责防连发，这里只做双保险
 
 ID_ENABLE = 1
 ID_TOP = 2
@@ -429,9 +431,8 @@ class HotCorners:
         # aware 进程用物理坐标（与 GetSystemMetrics 一致）；unaware 时退回逻辑坐标
         self.use_physical = HAS_PHYSICAL_CURSOR and DPI_MODE != "Unaware"
         self.get_cursor = user32.GetPhysicalCursorPos if self.use_physical else user32.GetCursorPos
-        # 边界自适应校准：兜底处理缩放/窗口边框导致"鼠标到不了右边缘"
-        self.right_eff = None
-        self.edge_probe = 0
+        # 只记录"鼠标够不到命中区"的诊断信息，绝不改写屏幕边界
+        self.edge_hint_at = 0.0
         self.interval = 0
         self.stats = {"ticks": 0, "fast": 0, "triggers": 0, "switches": 0}
         self.wndproc = WNDPROC(self._wndproc)  # 保持引用，防止被 GC
@@ -466,8 +467,6 @@ class HotCorners:
         # 屏幕布局变化：低频惰性刷新（每 64 次唤醒一次，4 次 GetSystemMetrics）
         if ticks & 63 == 0:
             self.bounds = self._bounds()
-            self.right_eff = None
-            self.edge_probe = 0
 
         if not cfg["enabled"]:
             self._set_interval(IDLE_MS)
@@ -476,25 +475,13 @@ class HotCorners:
         x, y = p.x, p.y
         left, top, right, bottom = self.bounds
         hit = int(cfg["hit_px"])
-        release = int(cfg["release_px"])
+        # 滞回半径相对"命中区外沿"计算，并限制上限。旧实现直接用 70px 距右边界，
+        # 触发后在角落附近小范围移动永远无法重新武装 —— 表现为"只用一次就失效"。
+        release = min(int(cfg["release_px"]), hit + RELEASE_CAP_PX)
         dwell = float(cfg["dwell_ms"])
 
-        # 边界自适应校准：鼠标已在角落 y 区域、也很靠右，却始终够不到缓存的
-        # 右边界（显示缩放变化后坐标空间不一致 / 窗口保留边框时会这样）。
-        # 只在距右边缘 EDGE_PROBE_RANGE 内校准，避免把普通操作误判成边缘。
-        if self.right_eff is None and right - EDGE_PROBE_RANGE < x < right - 5 \
-                and (y <= top + EDGE_PROBE_Y or y >= bottom - EDGE_PROBE_Y):
-            if x > self.edge_probe:
-                self.edge_probe = x
-                if right - self.edge_probe > hit + 5:
-                    self.right_eff = self.edge_probe + 1
-                    log("边界校准: 右边界 %s -> %s (dpi=%s, coords=%s)"
-                        % (right, self.right_eff, DPI_MODE,
-                           "physical" if self.use_physical else "logical"))
-        right = self.right_eff or right
-
         # 快速路径：远离右边缘 -> 降频、重新武装、立即返回
-        # near_px > release_px，因此此时必然已离开释放半径，可安全重置状态
+        # near_px > release，因此此时必然已离开滞回区，可安全重置状态
         if x < right - self.near_px:
             self._set_interval(IDLE_MS)
             self.armed_top = True
@@ -506,16 +493,29 @@ class HotCorners:
         self._set_interval(ACTIVE_MS)
         self.stats["fast"] += 1
 
-        corner_x = right - hit <= x <= right
-        top_hit = corner_x and top <= y <= top + hit
-        bottom_hit = corner_x and bottom - hit <= y <= bottom
+        # 命中区不设 x 上界：缩放下光标坐标可能略超缓存的屏幕边界
+        corner_x = x >= right - hit
+        top_hit = corner_x and top - EDGE_OVER_PX <= y <= top + hit
+        bottom_hit = corner_x and bottom - hit <= y <= bottom + EDGE_OVER_PX
         armed_top, armed_bottom = self.armed_top, self.armed_bottom
 
-        # 离开释放半径后重新武装（边沿触发）
-        if not armed_top and (x < right - release or y > top + release):
+        # 离开命中区外沿 + 滞回半径即重新武装（边沿触发，防止抖动连发）
+        rearm_x = x < right - hit - release
+        if not armed_top and (rearm_x or y > top + hit + release):
             self.armed_top = armed_top = True
-        if not armed_bottom and (x < right - release or y < bottom - release):
+        if not armed_bottom and (rearm_x or y < bottom - hit - release):
             self.armed_bottom = armed_bottom = True
+
+        # 仅诊断、绝不改写边界：鼠标贴在角落带、很靠右却够不到命中区
+        if right - EDGE_HINT_PX <= x < right - hit and (
+                top - EDGE_OVER_PX <= y <= top + hit or
+                bottom - hit <= y <= bottom + EDGE_OVER_PX):
+            now_hint = time.monotonic()
+            if now_hint - self.edge_hint_at > 30.0:
+                self.edge_hint_at = now_hint
+                log("边缘不可达提示: x=%d, 命中区 x>=%d, right=%d (dpi=%s, coords=%s)"
+                    % (x, right - hit, right, DPI_MODE,
+                       "physical" if self.use_physical else "logical"))
 
         top_action = cfg["top_right"]
         bottom_action = cfg["bottom_right"]
@@ -537,7 +537,7 @@ class HotCorners:
             elif (now - self.enter_top) * 1000 >= dwell and now >= self.cooldown_top:
                 self.armed_top = False
                 self.enter_top = 0.0
-                self.cooldown_top = now + 1.0
+                self.cooldown_top = now + ACTION_COOLDOWN_S
                 self._fire(top_action, "top")
         else:
             self.enter_top = 0.0
@@ -548,7 +548,7 @@ class HotCorners:
             elif (now - self.enter_bottom) * 1000 >= dwell and now >= self.cooldown_bottom:
                 self.armed_bottom = False
                 self.enter_bottom = 0.0
-                self.cooldown_bottom = now + (3.0 if bottom_action == "blackscreen" else 1.0)
+                self.cooldown_bottom = now + (3.0 if bottom_action == "blackscreen" else ACTION_COOLDOWN_S)
                 self._fire(bottom_action, "bottom")
         else:
             self.enter_bottom = 0.0
@@ -613,9 +613,10 @@ class HotCorners:
         elif cmd == ID_ABOUT:
             user32.MessageBoxW(
                 self.hwnd,
-                "%s  v%s\n\n右上角：%s\n右下角：%s\n\n轮询：%d/%dms（空闲/接近边缘）\nDPI：%s（%s 坐标）\n运行：唤醒 %d 次，高频 %d 次，触发 %d 次，调速 %d 次\n进程 CPU：%.2fs\n\n配置文件：%s"
+                "%s  v%s\n\n右上角：%s\n右下角：%s\n\n轮询：%d/%dms（空闲/接近边缘）\n重新武装：命中区外扩 %dpx\nDPI：%s（%s 坐标）\n运行：唤醒 %d 次，高频 %d 次，触发 %d 次，调速 %d 次\n进程 CPU：%.2fs\n\n配置文件：%s"
                 % (APP_NAME, APP_VERSION, TOP_LABELS.get(cfg["top_right"], "?"),
                    BOTTOM_LABELS.get(cfg["bottom_right"], "?"), IDLE_MS, ACTIVE_MS,
+                   min(int(cfg["release_px"]), int(cfg["hit_px"]) + RELEASE_CAP_PX),
                    DPI_MODE, "physical" if self.use_physical else "logical",
                    self.stats["ticks"], self.stats["fast"], self.stats["triggers"],
                    self.stats["switches"], time.process_time(), CONFIG_PATH),
@@ -642,7 +643,12 @@ class HotCorners:
                 self._show_menu()
                 return 0
             if msg in (WM_DISPLAYCHANGE, WM_SETTINGCHANGE):
-                self.bounds = self._bounds()  # 分辨率/显示器变化时立即刷新缓存
+                # 分辨率/缩放变化：立即刷新缓存并重置触发状态，避免旧坐标系残留
+                self.bounds = self._bounds()
+                self.armed_top = self.armed_bottom = True
+                self.enter_top = self.enter_bottom = 0.0
+                self.cooldown_top = self.cooldown_bottom = 0.0
+                self.edge_hint_at = 0.0
                 return 0
             if msg == WM_DESTROY:
                 if self.nid:

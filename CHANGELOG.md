@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.1.2] - 2026-12-14
+
+### Fixed
+- **"Works once, then never again"**: two independent state-machine bugs reproduced and fixed.
+  - The v1.1.1 adaptive edge calibration could rewrite the active right edge (e.g. `2560 -> 2530`) during ordinary cursor movement near the corner, permanently moving the hit zone away from the real screen corner. Calibration is removed entirely; the hit zone is now derived from the cached screen bounds and is never mutated at runtime. A throttled `边缘不可达提示` diagnostic line replaces it for troubleshooting, without changing behaviour.
+  - Re-arming required moving 70 px away from the screen edge. A user hovering in the corner area could therefore only trigger once. The hysteresis is now measured from the **outer edge of the hit zone** and capped at `hit_px + 8` (18 px by default), so a short pull-back re-arms the corner while a still cursor cannot machine-gun the action.
+- Action cooldown shortened from 1 s to 0.4 s (the `armed` flag already prevents repeats); blackout keeps its 3 s cooldown.
+- Hit zone no longer has an upper x bound and tolerates 2 px of overshoot, so cursor coordinates slightly beyond cached bounds are still a valid corner.
+- `WM_DISPLAYCHANGE` / `WM_SETTINGCHANGE` now also resets arm / dwell / cooldown state, so no stale state survives a resolution or scaling change.
+
+### Added
+- `scripts/test_logic.py`: regression cases for repeated triggers after a short pull-back, no permanent boundary shift, overshoot tolerance, and absence of calibration state.
+- `scripts/diagnose_repeat.py`: standalone reproduction of both failure paths without moving the real mouse.
+- Tray "About" dialog shows the effective re-arm radius.
+
 ## [1.1.1] - 2026-12-14
 
 ### Fixed

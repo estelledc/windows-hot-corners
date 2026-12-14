@@ -44,6 +44,11 @@ def ticks(n, gap=0.03):
         time.sleep(gap)
 
 
+def move(x, y, n=12):
+    cur[:] = [x, y]
+    ticks(n)
+
+
 def check(name, cond):
     print(("PASS  " if cond else "FAIL  ") + name)
     if not cond:
@@ -56,54 +61,57 @@ check("idle polling in middle", intervals[-1] == h.IDLE_MS)
 check("no trigger in middle", fires == [])
 
 # 2. Top-right dwell -> exactly one trigger, high-frequency polling
-cur[:] = [2558, 1]
-ticks(12)
+move(2558, 1)
 check("active polling near edge", intervals[-1] == h.ACTIVE_MS)
 check("top-right triggers taskview", fires == [("top", "taskview")])
 check("edge-triggered, no repeat", len(fires) == 1)
 
 # 3. Leave, re-arm, bottom-right -> blackscreen
-cur[:] = [1280, 720]
-ticks(6)
+move(1280, 720, 6)
 check("re-armed after leaving", obj.armed_top and obj.armed_bottom)
-cur[:] = [2558, 1439]
-ticks(12)
+move(2558, 1439)
 check("bottom-right triggers blackscreen", fires[-1] == ("bottom", "blackscreen"))
 check("exactly two triggers so far", len(fires) == 2)
 
 # 4. Dragging suppresses corners
-cur[:] = [1280, 720]
-ticks(6)
-cur[:] = [2558, 1]
+move(1280, 720, 6)
 drag[0] = True
-ticks(12)
+move(2558, 1)
 check("drag suppresses trigger", len(fires) == 2)
 drag[0] = False
 
-# 5. Coordinate-space offset: after a DPI/zoom change the cursor can only reach
-#    right-20 in the corner band. The detector must calibrate and still trigger.
-cur[:] = [1280, 720]
-ticks(6)
-obj.stats["ticks"] = 1            # avoid the 64-tick bounds refresh during the case
-obj.right_eff = None
-obj.edge_probe = 0
-cur[:] = [2540, 1]
-ticks(12)
-check("edge calibration applied", obj.right_eff == 2541)
-check("trigger after calibration", fires[-1] == ("top", "taskview"))
-check("exactly three triggers", len(fires) == 3)
+# 5. REGRESSION: short pull-back must re-arm. Old code required 70px from the
+#    screen edge, so a user hovering in the corner area could only ever trigger once.
+move(1280, 720, 6)
+move(2558, 1)
+n = len(fires)
+for _ in range(3):
+    move(2500, 30, 8)      # pull back 58px / 29px, nowhere near 70px from edge
+    move(2558, 1)
+check("repeated triggers after short pull-back", len(fires) == n + 3)
 
-# 6. No false calibration for ordinary cursor movement near the top edge
-cur[:] = [1280, 720]
-ticks(6)
-obj.stats["ticks"] = 1
-obj.right_eff = None
-obj.edge_probe = 0
-n_before = len(fires)
-cur[:] = [1280, 1]
-ticks(8)
-check("no false calibration in middle", obj.right_eff is None)
-check("no false trigger near top middle", len(fires) == n_before)
+# 6. REGRESSION: small movements in the corner band must NOT shift the active
+#    hit zone. Old adaptive calibration rewrote right 2560 -> 2530 permanently.
+move(1280, 720, 6)
+n = len(fires)
+move(2558, 1)
+move(2529, 1, 10)
+time.sleep(0.5)                 # let the short action cooldown expire
+move(2558, 1)
+check("no permanent boundary shift", len(fires) == n + 2)
+
+# 7. Coordinates slightly beyond the cached edge are still a valid corner
+move(1280, 720, 6)
+n = len(fires)
+move(2563, 1)
+check("x beyond cached right edge still hits", len(fires) == n + 1)
+
+# 8. Cursor on the top edge but far from the right does not trigger
+move(1280, 720, 6)
+n = len(fires)
+move(1280, 1, 10)
+check("no false trigger near top middle", len(fires) == n)
+check("no calibration state at all", not hasattr(obj, "right_eff"))
 
 print("\nStats: %s" % obj.stats)
 print("All logic regression tests passed")
